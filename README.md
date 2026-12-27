@@ -10,6 +10,8 @@ It started as a copy of Home Assistant's built-in `snmp` platform with a config 
 
 **Domain: `snmp_ui`** (not `snmp`). Home Assistant loads a `custom_components/<domain>` folder *instead of* a built-in integration with the same domain, not alongside it - so if this integration used the `snmp` domain, it would silently disable Home Assistant's built-in SNMP integration for everyone who installs it, and shadow any future core updates to it. Using `snmp_ui` keeps this integration fully independent: the built-in `snmp` integration (and any YAML config using `platform: snmp`) keeps working completely undisturbed, side by side with this one.
 
+Once the device and its entities are configured, the entities will be shown as unavailable if the device is offline.
+
 ## 📥 Installation (HACS)
 
 1. HACS → Integrations → ⋮ → Custom repositories → add `https://github.com/GernotAlthammer/ha-snmp` as type *Integration*.
