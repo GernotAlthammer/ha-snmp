@@ -35,10 +35,11 @@ from .const import (
     DEFAULT_COMMUNITY,
     DEFAULT_PORT,
     DEFAULT_PRIV_PROTOCOL,
-    DEFAULT_TIMEOUT,
     DEFAULT_VERSION,
     MAP_AUTH_PROTOCOLS,
     MAP_PRIV_PROTOCOLS,
+    POLL_RETRIES,
+    POLL_TIMEOUT,
     SNMP_VERSIONS,
 )
 
@@ -129,10 +130,14 @@ async def async_build_entry_request_args(
 
     try:
         # Try IPv4 first.
-        target = await UdpTransportTarget.create((host, port), timeout=DEFAULT_TIMEOUT)
+        target = await UdpTransportTarget.create(
+            (host, port), timeout=POLL_TIMEOUT, retries=POLL_RETRIES
+        )
     except PySnmpError:
         # Then try IPv6.
-        target = Udp6TransportTarget((host, port), timeout=DEFAULT_TIMEOUT)
+        target = Udp6TransportTarget(
+            (host, port), timeout=POLL_TIMEOUT, retries=POLL_RETRIES
+        )
 
     if version == "3":
         authproto = entry_data.get(CONF_AUTH_PROTOCOL, DEFAULT_AUTH_PROTOCOL)
