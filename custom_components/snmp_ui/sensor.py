@@ -3,6 +3,7 @@
 from datetime import timedelta
 import logging
 from struct import unpack
+import time
 from typing import override
 
 from pyasn1.codec.ber import decoder
@@ -73,11 +74,13 @@ from .const import (
     DEFAULT_NAME,
     DEFAULT_PORT,
     DEFAULT_PRIV_PROTOCOL,
-    DEFAULT_TIMEOUT,
     DEFAULT_VERSION,
     DOMAIN,
     MAP_AUTH_PROTOCOLS,
     MAP_PRIV_PROTOCOLS,
+    OFFLINE_BACKOFF,
+    POLL_RETRIES,
+    POLL_TIMEOUT,
     SNMP_VERSIONS,
 )
 from .util import async_build_entry_request_args, async_create_request_cmd_args
@@ -143,11 +146,15 @@ async def async_setup_platform(
 
     try:
         # Try IPv4 first.
-        target = await UdpTransportTarget.create((host, port), timeout=DEFAULT_TIMEOUT)
+        target = await UdpTransportTarget.create(
+            (host, port), timeout=POLL_TIMEOUT, retries=POLL_RETRIES
+        )
     except PySnmpError:
         # Then try IPv6.
         try:
-            target = Udp6TransportTarget((host, port), timeout=DEFAULT_TIMEOUT)
+            target = Udp6TransportTarget(
+                (host, port), timeout=POLL_TIMEOUT, retries=POLL_RETRIES
+            )
         except PySnmpError as err:
             _LOGGER.error("Invalid SNMP host: %s", err)
             return
@@ -178,7 +185,14 @@ async def async_setup_platform(
 
     value_template: ValueTemplate | None = config.get(CONF_VALUE_TEMPLATE)
 
-    data = SnmpData(request_args, baseoid, accept_errors, default_value)
+    # All YAML sensors pointing at the same host share one reachability state,
+    # so an offline device is only probed once per backoff period.
+    host_states = hass.data.setdefault(f"{DOMAIN}_yaml_host_states", {})
+    host_state = host_states.setdefault((host, port), HostState())
+
+    data = SnmpData(
+        request_args, baseoid, accept_errors, default_value, host_state=host_state
+    )
     async_add_entities([SnmpSensor(hass, data, trigger_entity_config, value_template)])
 
 
@@ -198,6 +212,9 @@ async def async_setup_entry(
     if serial_number := entry.data.get(CONF_SERIAL_NUMBER):
         device_info["serial_number"] = serial_number
 
+    # One reachability state shared by every sensor of this device.
+    host_state = HostState()
+
     entities: list[SnmpSensor] = []
     for sensor_conf in entry.options.get(CONF_SENSORS, []):
         baseoid = sensor_conf[CONF_BASEOID]
@@ -210,6 +227,7 @@ async def async_setup_entry(
             accept_errors=True,
             default_value=None,
             value_type=sensor_conf.get(CONF_VALUE_TYPE),
+            host_state=host_state,
         )
 
         unique_id = f"{entry.entry_id}_{sensor_conf[CONF_SENSOR_ID]}"
@@ -262,7 +280,11 @@ class SnmpSensor(ManualTriggerSensorEntity):
     async def async_added_to_hass(self) -> None:
         """Handle adding to Home Assistant."""
         await super().async_added_to_hass()
-        await self.async_update()
+        # Fetch the first value in the background instead of awaiting it here:
+        # adding the entity must not wait on a network round-trip, otherwise
+        # a switched-off device stalls the whole platform setup (and with it
+        # the Home Assistant startup) until every sensor has timed out.
+        self.async_schedule_update_ha_state(True)
 
     async def async_update(self) -> None:
         """Get the latest data and updates the states."""
@@ -286,10 +308,43 @@ class SnmpSensor(ManualTriggerSensorEntity):
         self._process_manual_data(variables)
 
 
+class HostState:
+    """Reachability state shared by all sensors that poll the same device.
+
+    Without this, every sensor of a switched-off device runs into its own
+    request timeout on every poll cycle. Once one request gets no answer,
+    all sensors of that device skip polling for OFFLINE_BACKOFF seconds.
+    """
+
+    def __init__(self) -> None:
+        """Initialize as reachable."""
+        self._offline_until = 0.0
+
+    def is_offline(self) -> bool:
+        """Return True while the device is in its offline backoff period."""
+        return time.monotonic() < self._offline_until
+
+    def mark_offline(self) -> None:
+        """Remember that the device didn't answer."""
+        self._offline_until = time.monotonic() + OFFLINE_BACKOFF
+
+    def mark_online(self) -> None:
+        """Remember that the device answered."""
+        self._offline_until = 0.0
+
+
 class SnmpData:
     """Get the latest data and update the states."""
 
-    def __init__(self, request_args, baseoid, accept_errors, default_value, value_type=None) -> None:
+    def __init__(
+        self,
+        request_args,
+        baseoid,
+        accept_errors,
+        default_value,
+        value_type=None,
+        host_state: HostState | None = None,
+    ) -> None:
         """Initialize the data object.
 
         `value_type` optionally forces the decoded value to a native Python
@@ -302,13 +357,29 @@ class SnmpData:
         self._accept_errors = accept_errors
         self._default_value = default_value
         self._value_type = value_type
+        self._host_state = host_state
         self.value = None
 
     async def async_update(self):
         """Get the latest data from the remote SNMP capable host."""
 
+        if self._host_state is not None and self._host_state.is_offline():
+            # The device recently didn't answer - don't wait for another
+            # timeout, just report "no value" until the backoff has passed.
+            if self._accept_errors:
+                self.value = self._default_value
+            return
+
         get_result = await get_cmd(*self._request_args)
         errindication, errstatus, errindex, restable = get_result
+
+        if self._host_state is not None:
+            # errindication means no usable response (timeout, auth failure);
+            # an errstatus still proves the device is up and answering.
+            if errindication:
+                self._host_state.mark_offline()
+            else:
+                self._host_state.mark_online()
 
         if errindication and not self._accept_errors:
             _LOGGER.error("SNMP error: %s", errindication)
