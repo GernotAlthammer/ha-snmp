@@ -74,6 +74,16 @@ DEFAULT_NAME = "SNMP"
 DEFAULT_PORT = "161"
 DEFAULT_PRIV_PROTOCOL = "none"
 DEFAULT_TIMEOUT = 8
+
+# Polling behaviour for sensors. pysnmp retries a timed-out request 5 times
+# by default, so the old 8 s timeout meant up to 6 x 8 s = 48 s per request
+# against a switched-off device - far longer than the 10 s poll interval.
+# 1 attempt + 1 retry at 3 s each keeps a dead host's worst case at ~6 s.
+POLL_TIMEOUT = 3
+POLL_RETRIES = 1
+# After a device fails to answer, its sensors skip polling for this many
+# seconds instead of each one timing out again on every 10 s cycle.
+OFFLINE_BACKOFF = 30
 DEFAULT_VERSION = "1"
 DEFAULT_VARTYPE = "none"
 
